@@ -30,7 +30,19 @@ pub struct Config {
     #[serde(default)]
     pub load_libraries: Vec<String>,
     #[serde(default)]
-    pub hook_libc_dlopen: bool
+    pub hook_libc_dlopen: bool,
+    #[serde(default)]
+    pub no_seccomp: bool,
+    #[serde(default)]
+    pub no_dlopen_hook: bool,
+    #[serde(default)]
+    pub no_sqlite_hook: bool,
+    #[serde(default)]
+    pub no_il2cpp_hook: bool,
+    /// Force the GUI renderer path: "vulkan" or "egl"; empty = auto-detect
+    /// via SystemInfo::get_graphicsDeviceType().
+    #[serde(default)]
+    pub gui_renderer: String
 }
 
 impl Config {

@@ -1,6 +1,8 @@
-mod main;
+pub mod main;
+pub mod frame_rate;
 mod zygisk;
 mod hook;
+mod integrity;
 pub mod utils;
 mod plugin_loader;
 pub mod dex_bridge;

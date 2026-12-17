@@ -46,6 +46,11 @@ pub fn get_assembly_image(assembly_name: &CStr) -> Result<*const Il2CppImage, Er
 }
 
 pub fn get_class(image: *const Il2CppImage, namespace: &CStr, class_name: &CStr) -> Result<*mut Il2CppClass, Error> {
+    if image.is_null() {
+        let msg = format!("get_class: null image for {}::{}", namespace.to_string_lossy(), class_name.to_string_lossy());
+        warn!("{}", msg);
+        return Err(Error::RuntimeError(msg));
+    }
     let class = il2cpp_class_from_name(image, namespace.as_ptr(), class_name.as_ptr());
     if class.is_null() {
         Err(Error::ClassNotFound(namespace.to_str().unwrap().to_owned(), class_name.to_str().unwrap().to_owned()))
@@ -56,6 +61,11 @@ pub fn get_class(image: *const Il2CppImage, namespace: &CStr, class_name: &CStr)
 }
 
 pub fn get_method(class: *mut Il2CppClass, name: &CStr, args_count: i32) -> Result<*const MethodInfo, Error> {
+    if class.is_null() {
+        let msg = format!("get_method: null class for {}", name.to_string_lossy());
+        warn!("{}", msg);
+        return Err(Error::RuntimeError(msg));
+    }
     let method = il2cpp_class_get_method_from_name(class, name.as_ptr(), args_count);
     if method.is_null() {
         Err(Error::MethodNotFound(name.to_str().unwrap().to_owned()))
@@ -66,6 +76,11 @@ pub fn get_method(class: *mut Il2CppClass, name: &CStr, args_count: i32) -> Resu
 }
 
 pub fn get_method_overload(class: *mut Il2CppClass, name: &str, params: &[Il2CppTypeEnum]) -> Result<*const MethodInfo, Error> {
+    if class.is_null() {
+        let msg = format!("get_method_overload: null class for {}", name);
+        warn!("{}", msg);
+        return Err(Error::RuntimeError(msg));
+    }
     let mut iter: *mut c_void = null_mut();
     
     loop {
@@ -167,6 +182,11 @@ pub fn get_method_addr_cached(class: *mut Il2CppClass, name: &CStr, args_count: 
 }
 
 pub fn find_nested_class(class: *mut Il2CppClass, name: &CStr) -> Result<*mut Il2CppClass, Error> {
+    if class.is_null() {
+        let msg = format!("find_nested_class: null class for {}", name.to_string_lossy());
+        warn!("{}", msg);
+        return Err(Error::RuntimeError(msg));
+    }
     let mut iter: *mut c_void = null_mut();
     loop {
         let nested_class = il2cpp_class_get_nested_types(class, &mut iter);
@@ -184,6 +204,10 @@ pub fn find_nested_class(class: *mut Il2CppClass, name: &CStr) -> Result<*mut Il
 
 pub fn get_field_value<T>(obj: *mut Il2CppObject, field: *mut FieldInfo) -> T {
     let mut value = MaybeUninit::uninit();
+    if field.is_null() {
+        warn!("get_field_value: null field");
+        return unsafe { std::mem::zeroed() };
+    }
     il2cpp_field_get_value(obj, field, unsafe { std::mem::transmute(&mut value) });
     unsafe { value.assume_init() }
 }
@@ -193,21 +217,30 @@ pub fn get_field_object_value<T>(obj: *mut Il2CppObject, field: *mut FieldInfo) 
 }
 
 pub fn get_field_ptr<T>(obj: *mut Il2CppObject, field: *mut FieldInfo) -> *mut T {
+    if field.is_null() {
+        return null_mut();
+    }
     unsafe { (obj as usize + (*field).offset as usize) as _ }
 }
 
 pub fn set_field_value<T>(obj: *mut Il2CppObject, field: *mut FieldInfo, value: &T) {
+    if field.is_null() { return; }
     il2cpp_field_set_value(obj, field, std::ptr::from_ref(value) as _);
 }
 
 pub fn set_field_object_value<T>(obj: *mut Il2CppObject, field: *mut FieldInfo, value: *const T) {
+    if field.is_null() { return; }
     il2cpp_field_set_value(obj, field, value as _);
 }
 
 pub fn get_field_from_name(class: *mut Il2CppClass, name: &CStr) -> *mut FieldInfo {
+    if class.is_null() {
+        warn!("get_field_from_name: null class for {}", name.to_string_lossy());
+        return null_mut();
+    }
     let field = il2cpp_class_get_field_from_name(class, name.as_ptr());
     if field.is_null() {
-        warn!("get_field_from_name: {} = NULL", name.to_str().unwrap());
+        warn!("get_field_from_name: {} = NULL", name.to_string_lossy());
     }
 
     return field;
@@ -579,6 +612,14 @@ pub struct SingletonLike {
 
 impl SingletonLike {
     pub fn new(class: *mut Il2CppClass) -> Option<SingletonLike> {
+        if class.is_null() {
+            static NULL_CLASS_WARNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = NULL_CLASS_WARNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 10 {
+                warn!("SingletonLike: null class (warn {}/{})", n + 1, 10);
+            }
+            return None;
+        }
         let method = il2cpp_class_get_method_from_name(class, c"get_Instance".as_ptr(), 0);
         if method.is_null() {
             warn!("SingletonLike: get_Instance method not found");

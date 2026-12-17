@@ -51,6 +51,8 @@ static ORIG_GIPA: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GDPA: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CREATE_INSTANCE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_QUEUE_PRESENT_KHR: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PRESENT_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CREATE_SC_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static ORIG_QUEUE_SUBMIT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_QUEUE_SUBMIT2: AtomicUsize = AtomicUsize::new(0);
 static ORIG_QUEUE_WAIT_IDLE: AtomicUsize = AtomicUsize::new(0);
@@ -1123,10 +1125,20 @@ unsafe extern "system" fn hk_vkCreateSwapchainKHR(
     p_allocator: *const vk::AllocationCallbacks<'_>,
     p_swapchain: *mut vk::SwapchainKHR
 ) -> vk::Result {
+    {
+        static SC_PROBES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SC_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+            crate::android::main::btrace(&format!("vk: create swapchain entry dev={:x}", device.as_raw()));
+        }
+    }
     let guard = HookGuard::enter();
-    let Some(orig) = resolve_device_fn(device, c"vkCreateSwapchainKHR", |d| {
-        d.swapchain_loader.fp().create_swapchain_khr
-    }) else {
+    let orig = match ORIG_CREATE_SC_TRAMP.load(Ordering::Acquire) {
+        0 => resolve_device_fn(device, c"vkCreateSwapchainKHR", |d| {
+            d.swapchain_loader.fp().create_swapchain_khr
+        }),
+        t => Some(unsafe { mem::transmute::<usize, vk::PFN_vkCreateSwapchainKHR>(t) }),
+    };
+    let Some(orig) = orig else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
 
@@ -1260,6 +1272,13 @@ fn resolve_orig_present(
         .and_then(|sc| state.swapchains.get(&sc.as_raw()).map(|s| s.device))
         .or_else(|| state.queues.get(&queue.as_raw()).map(|q| q.device));
 
+    // The inline-hook trampoline wins: the state device's function pointer
+    // may point at the very address we patched, and calling it would
+    // re-enter the wrapper.
+    let tramp = ORIG_PRESENT_TRAMP.load(Ordering::Acquire);
+    if tramp != 0 {
+        return Some(unsafe { mem::transmute::<usize, vk::PFN_vkQueuePresentKHR>(tramp) });
+    }
     device
         .and_then(|d| state.devices.get(&d.as_raw()))
         .map(|d| d.swapchain_loader.fp().queue_present_khr)
@@ -1273,6 +1292,11 @@ unsafe extern "system" fn hk_vkQueuePresentKHR(
     queue: vk::Queue,
     p_present_info: *const vk::PresentInfoKHR<'_>
 ) -> vk::Result {
+    static PRESENT_PROBES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let probe_n = PRESENT_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if probe_n < 5 {
+        crate::android::main::btrace(&format!("vk: present call #{}", probe_n));
+    }
     let guard = HookGuard::enter();
     let first_swapchain = p_present_info
         .as_ref()
@@ -1332,13 +1356,22 @@ unsafe extern "system" fn hk_vkQueuePresentKHR(
                 warn!("Gui mutex poisoned, recovering");
                 e.into_inner()
             });
-        if gui.is_empty() || gui.start_time.elapsed().as_secs_f32() < 1.0 {
+        static GUI_FRAME_PROBES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let empty = gui.is_empty();
+        let young = gui.start_time.elapsed().as_secs_f32() < 1.0;
+        if (empty || young) && GUI_FRAME_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+            crate::android::main::btrace(&format!("vk: gui frame skipped (empty={} young={})", empty, young));
+        }
+        if empty || young {
             None
         } else {
             gui.set_screen_size(logical_w, logical_h);
             let output = gui.run();
             let ppp = output.pixels_per_point;
             let primitives = gui.context.tessellate(output.shapes, ppp);
+            if GUI_FRAME_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+                crate::android::main::btrace("vk: gui frame drawn");
+            }
             Some((ppp, primitives, output.textures_delta))
         }
     };
@@ -1521,12 +1554,61 @@ unsafe extern "system" fn hk_vkGetDeviceProcAddr(
     }
     let _guard = HookGuard::enter();
     let real = gdpa(device, p_name);
+    // Unity caches device PFNs from the loader dispatch table before our
+    // hooks install, so the lookup results above are too late for it.
+    // Inline-hook the exact address gdpa returns for the two functions the
+    // overlay needs, catching calls through Unity's cached pointers.
+    if let (Some(r), true) = (real, Hachimi::is_initialized()) {
+        let nm = CStr::from_ptr(p_name);
+        let is_present = nm.to_str() == Ok("vkQueuePresentKHR");
+        let is_sc = nm.to_str() == Ok("vkCreateSwapchainKHR");
+        if is_present || is_sc {
+            let addr = r as usize;
+            let slot = if is_present { &ORIG_PRESENT_TRAMP } else { &ORIG_CREATE_SC_TRAMP };
+            if slot.load(Ordering::Acquire) == 0 {
+                let hk = if is_present {
+                    hk_vkQueuePresentKHR as usize
+                }
+                else {
+                    hk_vkCreateSwapchainKHR as usize
+                };
+                if let Ok(t) = Hachimi::instance().interceptor.hook(addr, hk) {
+                    slot.store(t, Ordering::Release);
+                    crate::android::main::btrace(&format!(
+                        "vk: inline-hooked gdpa {} @ {:x}",
+                        if is_present { "present" } else { "createSC" },
+                        addr
+                    ));
+                }
+            }
+        }
+    }
+    {
+        static LOOKUP_PROBES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = LOOKUP_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 400 {
+            let nm = CStr::from_ptr(p_name).to_string_lossy().into_owned();
+            crate::android::main::btrace(&format!(
+                "vk: gdpa {} dev={:x} real={:x} in_state={}",
+                nm,
+                device.as_raw(),
+                real.map_or(0, |f| f as usize),
+                lock_state().devices.contains_key(&device.as_raw())
+            ));
+        }
+    }
     if real.is_none() || !lock_state().devices.contains_key(&device.as_raw()) {
         return real;
     }
     let Ok(name) = CStr::from_ptr(p_name).to_str() else {
         return real;
     };
+    if name == "vkQueuePresentKHR" {
+        static GDPRA_PROBES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if GDPRA_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+            crate::android::main::btrace("vk: gdpa lookup vkQueuePresentKHR");
+        }
+    }
     lookup_device_hook(name).or(real)
 }
 
@@ -1665,6 +1747,35 @@ fn init_internal() -> Result<(), Error> {
 
     let orig_gdpa_ptr = interceptor.hook(gdpa_target, hk_vkGetDeviceProcAddr as usize)?;
     ORIG_GDPA.store(orig_gdpa_ptr, Ordering::Release);
+
+    // Unity caches device PFNs before this hook installs, so lookups through
+    // gdpa are missed. Hook the ICD export entries themselves (unwrapped from
+    // the loader trampolines) to catch calls through the cached pointers.
+    for (name, hk) in [
+        (c"vkCreateSwapchainKHR", hk_vkCreateSwapchainKHR as usize),
+        (c"vkQueuePresentKHR", hk_vkQueuePresentKHR as usize),
+    ] {
+        let sym = unsafe { libc::dlsym(vk_handle, name.as_ptr()) };
+        if sym.is_null() {
+            crate::android::main::btrace(&format!("vk: dlsym {} failed", name.to_string_lossy()));
+            continue;
+        }
+        let target = unwrap_branch_thunk(sym as usize);
+        crate::android::main::btrace(&format!(
+            "vk: ICD {} raw={:x} unwrapped={:x}",
+            name.to_string_lossy(),
+            sym as usize,
+            target
+        ));
+        match interceptor.hook(target, hk) {
+            Ok(_) => crate::android::main::btrace(&format!("vk: hooked ICD export {} @ {:x}", name.to_string_lossy(), target)),
+            Err(e) => crate::android::main::btrace(&format!(
+                "vk: hook ICD export {} failed: {}",
+                name.to_string_lossy(),
+                e
+            )),
+        }
+    }
 
     Ok(())
 }

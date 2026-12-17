@@ -104,8 +104,12 @@ fn init_internal(env: *mut jni::sys::JNIEnv) -> Result<(), Error> {
         // otherwise hook dlopen
     }
 
-    info!("Hooking {} at {:#x}", dlopen_name, dlopen_orig);
-    hachimi.interceptor.hook(dlopen_orig, dlopen_hook)?;
+    if hachimi.config.load().android.no_dlopen_hook {
+        info!("Skipping dlopen hook (no_dlopen_hook)");
+    } else {
+        info!("Hooking {} at {:#x}", dlopen_name, dlopen_orig);
+        hachimi.interceptor.hook(dlopen_orig, dlopen_hook)?;
+    }
 
     if !hachimi.config.load().disable_gui {
         info!("Hooking JNINativeInterface RegisterNatives");

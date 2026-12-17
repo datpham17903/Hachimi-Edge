@@ -729,6 +729,10 @@ fn get_motion_axis(env: &mut JNIEnv, input_event: &JObject, axis: jint) -> f32 {
 
 type NativeInjectEventFn = extern "C" fn(env: JNIEnv, obj: JObject, input_event: JObject, extra_param: jint) -> jboolean;
 extern "C" fn nativeInjectEvent(mut env: JNIEnv, obj: JObject, input_event: JObject, extra_param: jint) -> jboolean {
+    static INJECT_PROBES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if INJECT_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+        crate::android::main::btrace("input: nativeInjectEvent call");
+    }
     let action = env.call_method(&input_event, "getAction", "()I", &[])
         .unwrap()
         .i()
@@ -746,7 +750,14 @@ extern "C" fn nativeInjectEvent(mut env: JNIEnv, obj: JObject, input_event: JObj
     }
 
     let key_event_class = env.find_class("android/view/KeyEvent").unwrap();
-    if env.is_instance_of(&input_event, &key_event_class).unwrap() {
+    let is_key = env.is_instance_of(&input_event, &key_event_class).unwrap();
+    {
+        static EVT_PROBES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if EVT_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+            crate::android::main::btrace(&format!("input: event action={} key={}", action, is_key));
+        }
+    }
+    if is_key {
         let key_code = env.call_method(&input_event, "getKeyCode", "()I", &[])
             .unwrap()
             .i()
@@ -755,6 +766,12 @@ extern "C" fn nativeInjectEvent(mut env: JNIEnv, obj: JObject, input_event: JObj
             .unwrap()
             .i()
             .unwrap();
+        {
+            static KEY_PROBES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if KEY_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+                crate::android::main::btrace(&format!("input: key event code={} action={}", key_code, action));
+            }
+        }
 
         let pressed = action == ACTION_DOWN;
         let released = action == ACTION_UP;
@@ -817,6 +834,7 @@ extern "C" fn nativeInjectEvent(mut env: JNIEnv, obj: JObject, input_event: JObj
                             return get_orig_fn!(nativeInjectEvent, NativeInjectEventFn)(env, obj, input_event, extra_param);
                         };
                         gui.toggle_menu();
+                        crate::android::main::btrace("gui: toggle_menu");
                         return JNI_TRUE;
                     }
 
@@ -1261,7 +1279,337 @@ fn get_view(mut env: JNIEnv<'_>) -> Option<JObject<'_>> {
 
 pub static mut NATIVE_INJECT_EVENT_ADDR: usize = 0;
 
+/// ART fallback: the game registers `nativeInjectEvent` through
+/// RegisterNatives before the bridge's hook can observe it, so the address
+/// never arrives via the hook. In ART a jmethodID points at the ArtMethod;
+/// for a native method one of its entry-point fields holds the registered C
+/// function inside libunity.so. Scan for it.
+/// toString() a Java object into a Rust String, btracing each failure step
+/// so trace.log shows exactly where the JNI chain broke.
+fn jstring_of(env: &mut jni::JNIEnv, obj: &JObject, what: &str) -> Option<String> {
+    let j = match env.call_method(obj, "toString", "()Ljava/lang/String;", &[]) {
+        Ok(j) => j,
+        Err(e) => {
+            crate::android::main::btrace(&format!("jstr {}: call failed: {}", what, e));
+            return None;
+        }
+    };
+    let l = match j.l() {
+        Ok(l) => l,
+        Err(e) => {
+            crate::android::main::btrace(&format!("jstr {}: l() failed: {}", what, e));
+            return None;
+        }
+    };
+    let s = jni::objects::JString::from(l);
+    let owned: Option<String> = env.get_string(&s).ok().map(|cs| cs.into());
+    if owned.is_none() {
+        crate::android::main::btrace(&format!("jstr {}: get_string failed", what));
+    }
+    owned
+}
+
+fn describe_jni_exc(env: &mut jni::JNIEnv, context: &str) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_describe();
+        // logcat drops these lines on some devices; mirror the exception
+        // class and message into trace.log via btrace so they survive.
+        let detail = match env.exception_occurred() {
+            Ok(t) => {
+                let obj: JObject = t.into();
+                jstring_of(env, &obj, "exc").unwrap_or_default()
+            }
+            Err(e) => format!("<exception_occurred failed: {}>", e),
+        };
+        crate::android::main::btrace(&format!("input: jni exception during {}: {}", context, detail));
+        let _ = env.exception_clear();
+    }
+}
+
+fn resolve_native_inject_event_addr(env: &mut jni::JNIEnv) -> Option<usize> {
+    // A JNI-attached thread resolves FindClass against the system class
+    // loader; UnityPlayer is an app class. Get the app's ClassLoader and
+    // call Class.forName(name, false, loader) explicitly.
+    let app = match env
+        .call_static_method(
+            "android/app/ActivityThread",
+            "currentApplication",
+            "()Landroid/app/Application;",
+            &[],
+        )
+        .and_then(|j| j.l())
+    {
+        Ok(o) => o,
+        Err(e) => {
+            describe_jni_exc(env, "currentApplication");
+            crate::android::main::btrace(&format!("input: currentApplication failed: {}", e));
+            return None;
+        }
+    };
+    let loader = match env
+        .call_method(&app, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
+        .and_then(|j| j.l())
+    {
+        Ok(o) => o,
+        Err(e) => {
+            describe_jni_exc(env, "getClassLoader");
+            crate::android::main::btrace(&format!("input: getClassLoader failed: {}", e));
+            return None;
+        }
+    };
+    if let Some(c) = jstring_of(env, &app, "app") {
+        crate::android::main::btrace(&format!("input: app = {}", c));
+    }
+    if let Some(c) = jstring_of(env, &loader, "loader") {
+        crate::android::main::btrace(&format!("input: loader = {}", c));
+    }
+    // Dot form, not slashes: ART on newer Android rejects "Invalid name"
+    // for slash-separated names passed to Class.forName.
+    let name_str = env.new_string("com.unity3d.player.UnityPlayer").ok()?;
+    // Try initialize=false first (UnityPlayer's static init can throw on
+    // this thread); fall back to true, then to a plain FindClass whose
+    // error text is at least diagnostic.
+    let mut cls: Option<JObject> = None;
+    for initialize in [false, true] {
+        match env
+            .call_static_method(
+                "java/lang/Class",
+                "forName",
+                "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;",
+                &[
+                    JValue::Object(&name_str),
+                    JValue::Bool(initialize as jboolean),
+                    JValue::Object(&loader),
+                ],
+            )
+            .and_then(|j| j.l())
+        {
+            Ok(o) => {
+                cls = Some(o);
+                break;
+            }
+            Err(e) => {
+                describe_jni_exc(env, &format!("Class.forName(init={})", initialize));
+                crate::android::main::btrace(&format!("input: Class.forName(init={}) failed: {}", initialize, e));
+            }
+        }
+    }
+    let cls = match cls {
+        Some(o) => o,
+        None => match env.find_class("com/unity3d/player/UnityPlayer") {
+            Ok(c) => {
+                crate::android::main::btrace("input: find_class unexpectedly worked");
+                c.into()
+            }
+            Err(e) => {
+                describe_jni_exc(env, "find_class");
+                crate::android::main::btrace(&format!("input: find_class failed: {}", e));
+                return None;
+            }
+        },
+    };
+    let cls_raw = cls.into_raw();
+    // Current Unity registers nativeInjectEvent as an INSTANCE method, so
+    // get_static_method_id throws NoSuchMethodError. Try static then
+    // instance, and clear the pending exception every time: an uncleared
+    // pending exception crashes the process when the thread detaches.
+    const SIGS: [&str; 2] = ["(Landroid/view/InputEvent;I)Z", "(Landroid/view/InputEvent;)Z"];
+    let mut method = 0usize;
+    for sig in SIGS {
+        let c = unsafe { jni::objects::JObject::from_raw(cls_raw) };
+        if let Ok(m) = env.get_static_method_id(jni::objects::JClass::from(c), "nativeInjectEvent", sig) {
+            method = m.into_raw() as usize;
+            break;
+        }
+        describe_jni_exc(env, &format!("get_static_method_id {}", sig));
+    }
+    if method == 0 {
+        for sig in SIGS {
+            let c = unsafe { jni::objects::JObject::from_raw(cls_raw) };
+            if let Ok(m) = env.get_method_id(jni::objects::JClass::from(c), "nativeInjectEvent", sig) {
+                method = m.into_raw() as usize;
+                break;
+            }
+            describe_jni_exc(env, &format!("get_method_id {}", sig));
+        }
+    }
+    if method == 0 {
+        crate::android::main::btrace("input: nativeInjectEvent method id not found");
+        return None;
+    }
+    let (lo, hi) = match libunity_exec_range() {
+        Some(r) => r,
+        None => {
+            crate::android::main::btrace("input: no libunity exec range in maps");
+            return None;
+        }
+    };
+    crate::android::main::btrace(&format!("input: jmethodID {:#x}", method));
+    // ART 17 no longer exposes the raw entry pointer in the ArtMethod's
+    // first qwords, so prefer scanning libunity's RegisterNatives tables:
+    // { name, sig, fn } triples where `name` points at the method name.
+    if let Some(addr) = find_registered_fn("nativeInjectEvent") {
+        return Some(addr);
+    }
+    crate::android::main::btrace("input: triple scan failed; trying ArtMethod scan");
+    let (lo, hi) = match libunity_exec_range() {
+        Some(r) => r,
+        None => {
+            crate::android::main::btrace("input: no libunity exec range in maps");
+            return None;
+        }
+    };
+    crate::android::main::btrace(&format!("input: scanning ArtMethod {:#x} in [{:#x},{:#x})", method, lo, hi));
+    for off in (0..64usize).step_by(8) {
+        let v = unsafe { (method as *const usize).add(off).read_unaligned() };
+        if v >= lo && v < hi {
+            crate::android::main::btrace(&format!("input: ArtMethod scan hit at +{:#x}", off));
+            return Some(v);
+        }
+        crate::android::main::btrace(&format!("input: ArtMethod[+{:#x}] = {:#x}", off, v));
+    }
+    crate::android::main::btrace("input: ArtMethod scan found nothing");
+    None
+}
+
+/// All libunity.so mappings as (lo, hi, exec).
+fn libunity_maps() -> Vec<(usize, usize, bool)> {
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return Vec::new() };
+    let mut out = Vec::new();
+    for line in maps.lines() {
+        if !line.contains("libunity.so") {
+            continue;
+        }
+        let mut it = line.split(' ');
+        let Some(range) = it.next() else { continue };
+        let Some(perms) = it.next() else { continue };
+        let Some((a, b)) = range.split_once('-') else { continue };
+        let Ok(a) = usize::from_str_radix(a, 16) else { continue };
+        let Ok(b) = usize::from_str_radix(b, 16) else { continue };
+        out.push((a, b, perms.contains('x')));
+    }
+    out
+}
+
+/// Find the native function pointer registered for `method_name` by
+/// scanning libunity's JNINativeMethod tables: triples of
+/// { name, sig, fn } where `name` points at the method-name string.
+fn find_registered_fn(method_name: &str) -> Option<usize> {
+    let maps = libunity_maps();
+    if maps.is_empty() {
+        return None;
+    }
+    let name_bytes = method_name.as_bytes();
+    // 1. locate the NUL-terminated name string in any mapping
+    let mut name_addr = 0usize;
+    for &(lo, hi, _) in &maps {
+        let mut off = 0usize;
+        while off + name_bytes.len() + 1 <= hi - lo {
+            let base = unsafe { (lo + off) as *const u8 };
+            let slice = unsafe { std::slice::from_raw_parts(base, name_bytes.len() + 1) };
+            if &slice[..name_bytes.len()] == name_bytes && slice[name_bytes.len()] == 0 {
+                name_addr = lo + off;
+                break;
+            }
+            // byte-by-byte: .rodata strings are packed tight, the name may
+            // start at any alignment
+            off += 1;
+        }
+        if name_addr != 0 {
+            break;
+        }
+    }
+    if name_addr == 0 {
+        crate::android::main::btrace("input: name string not found in libunity");
+        return None;
+    }
+    crate::android::main::btrace(&format!("input: name string at {:#x}", name_addr));
+    // 2. scan data mappings for qwords == name_addr; fn is two qwords later
+    for &(lo, hi, exec) in &maps {
+        if exec {
+            continue;
+        }
+        let mut off = 0usize;
+        while off + 24 <= hi - lo {
+            let base = (lo + off) as *const u8;
+            let q = |o: usize| -> u64 { unsafe { (base.add(o) as *const u64).read_unaligned() } };
+            if q(0) == name_addr as u64 {
+                let sig = q(8);
+                let f = q(16);
+                let sig_ok = maps.iter().any(|&(a, b, _)| sig >= a as u64 && sig < b as u64)
+                    && unsafe { *(sig as *const u8) == b'(' };
+                let fn_ok = maps.iter().any(|&(a, b, e)| f >= a as u64 && f < b as u64 && e);
+                crate::android::main::btrace(&format!(
+                    "input: triple @ {:#x} sig={:#x} fn={:#x} sig_ok={} fn_ok={}",
+                    lo + off,
+                    sig,
+                    f,
+                    sig_ok,
+                    fn_ok
+                ));
+                if sig_ok && fn_ok {
+                    return Some(f as usize);
+                }
+            }
+            off += 8;
+        }
+    }
+    None
+}
+
+fn libunity_exec_range() -> Option<(usize, usize)> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let mut lo = usize::MAX;
+    let mut hi = 0usize;
+    for line in maps.lines() {
+        if !line.contains("libunity.so") {
+            continue;
+        }
+        let mut parts = line.split(' ');
+        let range = parts.next()?;
+        let perms = parts.next()?;
+        if !perms.contains('x') {
+            continue;
+        }
+        let (a, b) = range.split_once('-')?;
+        let a = usize::from_str_radix(a, 16).ok()?;
+        let b = usize::from_str_radix(b, 16).ok()?;
+        if a < lo {
+            lo = a;
+        }
+        if b > hi {
+            hi = b;
+        }
+    }
+    if lo == usize::MAX {
+        None
+    }
+    else {
+        Some((lo, hi))
+    }
+}
+
 fn init_internal() -> Result<(), Error> {
+    if unsafe { NATIVE_INJECT_EVENT_ADDR } == 0 {
+        if let Some(vm) = crate::android::main::java_vm() {
+            if let Ok(mut env) = vm.get_env() {
+                match resolve_native_inject_event_addr(&mut env) {
+                    Some(addr) => {
+                        crate::android::main::btrace(&format!("input: resolved nativeInjectEvent {:#x}", addr));
+                        info!("Resolved nativeInjectEvent via ART scan: {:#x}", addr);
+                        unsafe { NATIVE_INJECT_EVENT_ADDR = addr };
+                    }
+                    None => crate::android::main::btrace("input: ART fallback found nothing"),
+                }
+            }
+            else {
+                crate::android::main::btrace("input: get_env failed");
+            }
+        }
+        else {
+            crate::android::main::btrace("input: no java vm");
+        }
+    }
     let native_inject_event_addr = unsafe { NATIVE_INJECT_EVENT_ADDR };
     if native_inject_event_addr != 0 {
         info!("Hooking nativeInjectEvent");
@@ -1278,4 +1626,40 @@ pub fn init() {
     init_internal().unwrap_or_else(|e| {
         error!("Init failed: {}", e);
     });
+    if unsafe { NATIVE_INJECT_EVENT_ADDR } == 0 {
+        // Resolution failed (e.g. the class was not loadable yet); keep
+        // retrying in the background so a transient failure does not kill
+        // input handling for the whole session.
+        std::thread::Builder::new()
+            .name("hachimi-input-retry".to_owned())
+            .spawn(|| {
+                for attempt in 1..=12 {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    let vm = match crate::android::main::java_vm() {
+                        Some(vm) => vm,
+                        None => continue,
+                    };
+                    let mut env = match vm.attach_current_thread_as_daemon() {
+                        Ok(e) => e,
+                        Err(e) => {
+                            crate::android::main::btrace(&format!("input-retry: attach failed: {}", e));
+                            continue;
+                        }
+                    };
+                    match resolve_native_inject_event_addr(&mut env) {
+                        Some(addr) => {
+                            crate::android::main::btrace(&format!("input-retry: resolved {:#x} on attempt {}", addr, attempt));
+                            unsafe { NATIVE_INJECT_EVENT_ADDR = addr };
+                            if let Err(e) = Hachimi::instance().interceptor.hook(addr, nativeInjectEvent as usize) {
+                                crate::android::main::btrace(&format!("input-retry: hook failed: {}", e));
+                            }
+                            return;
+                        }
+                        None => crate::android::main::btrace(&format!("input-retry: attempt {} found nothing", attempt)),
+                    }
+                }
+                crate::android::main::btrace("input-retry: gave up");
+            })
+            .ok();
+    }
 }

@@ -375,7 +375,7 @@ impl Hachimi {
         }
 
         #[cfg(target_os = "android")]
-        if filename_lower.contains("libnative.so") {
+        if filename_lower.contains("libnative.so") && !self.config.load().android.no_sqlite_hook {
             unsafe {
                 let handle_ptr = handle as *mut libc::c_void;
 
@@ -422,23 +422,29 @@ impl Hachimi {
 
         info!("GameAssembly finished loading");
         il2cpp::symbols::init();
-        il2cpp::hook::init();
+        if !self.config.load().android.no_il2cpp_hook {
+            il2cpp::hook::init();
+        }
 
         // By the time it finished hooking the game will have already finished initializing
         GameSystem::on_game_initialized();
 
         let config = self.config.load();
+        crate::android::main::btrace("on_hooking_finished: pre-gui");
         if !config.disable_gui {
             gui_impl::init();
         }
+        crate::android::main::btrace("on_hooking_finished: post-gui");
 
         if config.enable_ipc {
             ipc::start_http(config.ipc_listen_all);
         }
 
         hachimi_impl::on_hooking_finished(self);
+        crate::android::main::btrace("on_hooking_finished: post-impl");
 
         Hachimi::instance().start_translation_updater_thread();
+        crate::android::main::btrace("on_hooking_finished: post-tl-thread");
 
         for plugin in self.plugins.lock().unwrap().iter() {
             info!("Initializing plugin: {}", plugin.name);
@@ -447,6 +453,7 @@ impl Hachimi {
                 info!("Plugin init failed");
             }
         }
+        crate::android::main::btrace("on_hooking_finished: done");
     }
 
     pub fn get_data_path<P: AsRef<Path>>(&self, rel_path: P) -> PathBuf {
