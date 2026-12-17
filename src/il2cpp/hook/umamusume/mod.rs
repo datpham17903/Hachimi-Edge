@@ -177,6 +177,7 @@ mod TitleViewController;
 pub mod MainGameInitializer;
 pub mod Director;
 mod CySpringNative;
+mod FrameRateController;
 pub mod LiveViewController;
 pub mod LiveTimeController;
 pub mod HomeViewController;
@@ -355,6 +356,7 @@ pub fn init() {
     PartsSupportCardImproveDetail::init(image);
     Director::init(image);
     CySpringNative::init(image);
+    FrameRateController::init(image);
     LiveViewController::init(image);
     LiveTimeController::init(image);
     HomeViewController::init(image);

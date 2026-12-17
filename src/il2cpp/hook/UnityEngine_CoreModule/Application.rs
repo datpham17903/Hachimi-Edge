@@ -3,7 +3,41 @@ use std::sync::{atomic};
 use crate::{core::Hachimi, il2cpp::{api::il2cpp_resolve_icall, symbols::get_method_addr, types::*}};
 
 type SetTargetFrameRateFn = extern "C" fn(value: i32);
+
+// The game pins itself to vsync via QualitySettings.vSyncCount, which Unity
+// honors over Application.targetFrameRate — hooking only the frame rate
+// leaves the game at the display refresh (60). Force vsync off whenever
+// hachimi controls fps. (Same mechanism as the reference uma_bridge:
+// get/set_targetFrameRate + get/set_vSyncCount + fps_tick.)
+type SetVSyncCountFn = extern "C" fn(value: i32);
+pub extern "C" fn set_vSyncCount(mut value: i32) {
+    {
+        static PROBE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if PROBE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+            crate::android::main::btrace(&format!("app: set_vSyncCount called value={}", value));
+        }
+    }
+    let target_fps = Hachimi::instance().target_fps.load(atomic::Ordering::Relaxed);
+    if target_fps != -1 {
+        value = 0;
+    }
+    // The hook may be uninstalled (method lookup failed): skip the orig call
+    // instead of calling a null trampoline.
+    let trampoline =
+        Hachimi::instance().interceptor.get_trampoline_addr(set_vSyncCount as *const () as usize);
+    if trampoline != 0 {
+        let orig_fn: SetVSyncCountFn = unsafe { std::mem::transmute(trampoline) };
+        orig_fn(value);
+    }
+}
+
 pub extern "C" fn set_targetFrameRate(mut value: i32) {
+    {
+        static PROBE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if PROBE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+            crate::android::main::btrace(&format!("app: set_targetFrameRate called value={}", value));
+        }
+    }
     #[cfg(target_os = "windows")]
     LAST_GAME_FPS.store(value, atomic::Ordering::Relaxed);
 
@@ -20,6 +54,24 @@ pub extern "C" fn set_targetFrameRate(mut value: i32) {
         }
     }
     get_orig_fn!(set_targetFrameRate, SetTargetFrameRateFn)(value);
+    {
+        // Verify Unity actually holds our value: read the target back.
+        static RB_PROBE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if RB_PROBE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+            let get_addr = unsafe {
+                il2cpp_resolve_icall(c"UnityEngine.Application::get_targetFrameRate".as_ptr())
+                    as usize
+            };
+            if get_addr != 0 {
+                let get_fn: extern "C" fn() -> i32 = unsafe { std::mem::transmute(get_addr) };
+                crate::android::main::btrace(&format!(
+                    "app: targetFrameRate fwd={} readback={}",
+                    value,
+                    unsafe { get_fn() }
+                ));
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -71,7 +123,74 @@ pub fn init(UnityEngine_CoreModule: *const Il2CppImage) {
     let set_targetFrameRate_addr = il2cpp_resolve_icall(
         c"UnityEngine.Application::set_targetFrameRate(System.Int32)".as_ptr()
     );
+    crate::android::main::btrace(&format!(
+        "app: set_targetFrameRate icall @ {:#x}",
+        set_targetFrameRate_addr as usize
+    ));
     new_hook!(set_targetFrameRate_addr, set_targetFrameRate);
+
+    // set_vSyncCount is a plain C# method, not an icall — resolve via method.
+    get_class_or_return!(UnityEngine_CoreModule, UnityEngine, QualitySettings);
+    {
+        // il2cpp symbols are resolved lazily at runtime (not dynsym exports),
+        // so go through hachimi's api module, not a direct extern declaration.
+        let mut iter: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut m = unsafe { crate::il2cpp::api::il2cpp_class_get_methods(QualitySettings, &mut iter) };
+        let mut count = 0;
+        while !m.is_null() && count < 40 {
+            let s = unsafe { std::ffi::CStr::from_ptr((*m).name) }.to_string_lossy().into_owned();
+            crate::android::main::btrace(&format!("app: QualitySettings method: {}", s));
+            m = unsafe { crate::il2cpp::api::il2cpp_class_get_methods(QualitySettings, &mut iter) };
+            count += 1;
+        }
+        crate::android::main::btrace(&format!("app: QualitySettings methods counted: {}", count));
+        let mut iter3: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut f = unsafe { crate::il2cpp::api::il2cpp_class_get_fields(QualitySettings, &mut iter3) };
+        let mut fc = 0;
+        while !f.is_null() && fc < 40 {
+            let nm = unsafe { crate::il2cpp::api::il2cpp_field_get_name(f) };
+            if !nm.is_null() {
+                let s = unsafe { std::ffi::CStr::from_ptr(nm) }.to_string_lossy().into_owned();
+                crate::android::main::btrace(&format!("app: QualitySettings field: {}", s));
+            }
+            f = unsafe { crate::il2cpp::api::il2cpp_class_get_fields(QualitySettings, &mut iter3) };
+            fc += 1;
+        }
+        crate::android::main::btrace(&format!("app: QualitySettings fields counted: {}", fc));
+        // Control: the same iteration over Application (known-good hooks).
+        let mut iter2: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut m2 = unsafe { crate::il2cpp::api::il2cpp_class_get_methods(Application, &mut iter2) };
+        let mut n2 = 0;
+        while !m2.is_null() && n2 < 5 {
+            let s = unsafe { std::ffi::CStr::from_ptr((*m2).name) }.to_string_lossy().into_owned();
+            crate::android::main::btrace(&format!("app: Application method sample: {}", s));
+            m2 = unsafe { crate::il2cpp::api::il2cpp_class_get_methods(Application, &mut iter2) };
+            n2 += 1;
+        }
+        crate::android::main::btrace(&format!("app: Application methods sampled: {}", n2));
+    }
+    let vsync_addr = get_method_addr(QualitySettings, c"set_vSyncCount", 1);
+    crate::android::main::btrace(&format!(
+        "app: set_vSyncCount method @ {:#x}",
+        vsync_addr as usize
+    ));
+    new_hook!(vsync_addr, set_vSyncCount);
+
+    // The game may set vsync/target rate before the hook installs: re-apply
+    // our values a few times after init so the cap sticks.
+    let target_fps = Hachimi::instance().target_fps.load(atomic::Ordering::Relaxed);
+    if target_fps != -1 {
+        for delay_secs in [1u64, 4, 10] {
+            std::thread::Builder::new()
+                .name("hachimi-fps-poke".to_owned())
+                .spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+                    set_vSyncCount(0);
+                    set_targetFrameRate(target_fps);
+                })
+                .ok();
+        }
+    }
 
     #[cfg(target_os = "windows")]
     {
