@@ -36,24 +36,7 @@ fn eglQuerySurface(display: EGLDisplay, surface: EGLSurface, attribute: EGLint, 
 
 // Performance critical, store the trampoline addr directly
 static mut EGLSWAPBUFFERS_ADDR: usize = 0;
-static mut EGLSWAPINTERVAL_ADDR: usize = 0;
-static ORIG_EGL_SWAP_INTERVAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-type EglSwapIntervalFn = extern "C" fn(EGLDisplay, EGLint) -> EGLBoolean;
-
-extern "C" fn hk_eglSwapInterval(display: EGLDisplay, interval: EGLint) -> EGLBoolean {
-    let trampoline =
-        ORIG_EGL_SWAP_INTERVAL.load(std::sync::atomic::Ordering::Acquire);
-    if trampoline == 0 {
-        return 1;
-    }
-    let orig: EglSwapIntervalFn = unsafe { std::mem::transmute(trampoline) };
-    let target = Hachimi::instance().target_fps.load(std::sync::atomic::Ordering::Relaxed);
-    if target > 0 && interval != 0 {
-        return orig(display, 0);
-    }
-    orig(display, interval)
-}
 type EGLSwapBuffersFn = extern "C" fn(display: EGLDisplay, surface: EGLSurface) -> EGLBoolean;
 extern "C" fn eglSwapBuffers(display: EGLDisplay, surface: EGLSurface) -> EGLBoolean {
     {
@@ -63,23 +46,6 @@ extern "C" fn eglSwapBuffers(display: EGLDisplay, surface: EGLSurface) -> EGLBoo
         let n = SWAP_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if n % 240 == 0 && n < 7200 {
             crate::android::main::btrace(&format!("egl: swap count {}", n));
-        }
-    }
-    {
-        // Unity's player loop blocks on the EGL swap interval (vsync), so
-        // targetFrameRate alone cannot exceed the display rate. Drop the
-        // interval once when hachimi controls fps.
-        static INTERVAL_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let target = Hachimi::instance().target_fps.load(std::sync::atomic::Ordering::Relaxed);
-        if target > 0
-            && !INTERVAL_DONE.load(std::sync::atomic::Ordering::Relaxed)
-            && unsafe { EGLSWAPINTERVAL_ADDR } != 0
-        {
-            INTERVAL_DONE.store(true, std::sync::atomic::Ordering::Relaxed);
-            type EglSwapIntervalFn = extern "C" fn(EGLDisplay, EGLint) -> EGLBoolean;
-            let f: EglSwapIntervalFn = unsafe { std::mem::transmute(unsafe { EGLSWAPINTERVAL_ADDR }) };
-            let res = unsafe { f(display, 0) };
-            crate::android::main::btrace(&format!("egl: eglSwapInterval(0) res={}", res));
         }
     }
     let orig_fn: EGLSwapBuffersFn = unsafe { std::mem::transmute(EGLSWAPBUFFERS_ADDR) };
@@ -206,13 +172,6 @@ fn init_internal() -> Result<(), Error> {
         EGLSWAPBUFFERS_ADDR = Hachimi::instance().interceptor.hook(eglSwapBuffers_addr as usize, eglSwapBuffers as usize)?;
         EGLGETPROCADDRESS_ADDR = libc::dlsym(egl_handle, c"eglGetProcAddress".as_ptr()) as usize;
         EGLQUERYSURFACE_ADDR = libc::dlsym(egl_handle, c"eglQuerySurface".as_ptr()) as usize;
-        EGLSWAPINTERVAL_ADDR = libc::dlsym(egl_handle, c"eglSwapInterval".as_ptr()) as usize;
-        if unsafe { EGLSWAPINTERVAL_ADDR } != 0 {
-            let t = Hachimi::instance()
-                .interceptor
-                .hook(unsafe { EGLSWAPINTERVAL_ADDR }, hk_eglSwapInterval as usize)?;
-            ORIG_EGL_SWAP_INTERVAL.store(t, std::sync::atomic::Ordering::Release);
-        }
     }
     crate::android::main::btrace("render: hooks installed");
 

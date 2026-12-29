@@ -8,7 +8,14 @@ pub extern "C" fn set_vSyncCount(mut value: i32) {
     if vsync_count != -1 {
         value = vsync_count;
     }
-    get_orig_fn!(set_vSyncCount, SetVSyncCountFn)(value);
+    // May be called by the GUI vsync toggle while unhooked (GUI-only mode);
+    // skip the orig call rather than jumping through a null trampoline.
+    let trampoline =
+        Hachimi::instance().interceptor.get_trampoline_addr(set_vSyncCount as *const () as usize);
+    if trampoline != 0 {
+        let orig: SetVSyncCountFn = unsafe { std::mem::transmute(trampoline) };
+        orig(value);
+    }
 }
 
 pub fn init(_UnityEngine_CoreModule: *const Il2CppImage) {

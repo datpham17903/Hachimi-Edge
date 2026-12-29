@@ -21,14 +21,18 @@ impl HookHandle {
     unsafe fn unhook(&self) -> Result<(), Error> {
         match self.hook_type {
             HookType::Function => interceptor_impl::unhook(self),
-            HookType::Vtable => interceptor_impl::unhook_vtable(self)
+            HookType::Vtable => interceptor_impl::unhook_vtable(self),
+            HookType::Manual => Ok(())
         }
     }
 }
 
 pub enum HookType {
     Function,
-    Vtable
+    Vtable,
+    /// A JNI data_-pointer replacement (no .text trampoline to restore);
+    /// unhooking is a no-op since the process owns the ArtMethod for its life.
+    Manual
 }
 
 impl Interceptor {
@@ -61,6 +65,18 @@ impl Interceptor {
         }
     }
 
+    /// Register an already-installed hook whose "trampoline" is simply the
+    /// original function pointer (used by the JNI ArtMethod.data_ replacement:
+    /// no .text was patched, so there is nothing to build a trampoline from).
+    /// Makes get_orig_fn!(hook) return `orig_addr`.
+    pub fn register_manual(&self, hook_addr: usize, orig_addr: usize) {
+        self.hook_map.lock().unwrap().insert(hook_addr, HookHandle {
+            orig_addr,
+            trampoline_addr: orig_addr,
+            hook_type: HookType::Manual,
+        });
+    }
+
     pub fn get_trampoline_addr(&self, hook_addr: usize) -> usize {
         if let Some(hook) = self.hook_map.lock().unwrap().get(&hook_addr) {
             hook.trampoline_addr
@@ -68,6 +84,17 @@ impl Interceptor {
         else {
             warn!("Attempted to get invalid hook: {}", hook_addr);
             0
+        }
+    }
+
+    /// Returns the trampoline (original) address when `hook_addr` is hooked, or
+    /// `fallback` when it isn't. Unlike `get_trampoline_addr` this does not warn,
+    /// so a hook wrapper may be called directly (with the raw method address as
+    /// fallback) in GUI-only mode where the `.text` hook was never installed.
+    pub fn trampoline_or(&self, hook_addr: usize, fallback: usize) -> usize {
+        match self.hook_map.lock().unwrap().get(&hook_addr) {
+            Some(hook) => hook.trampoline_addr,
+            None => fallback
         }
     }
 

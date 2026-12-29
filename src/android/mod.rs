@@ -1,5 +1,8 @@
 pub mod main;
 pub mod frame_rate;
+pub mod fps_safe;
+pub mod fps_frc_safe;
+pub mod skill_desc_safe;
 mod zygisk;
 mod hook;
 mod integrity;

@@ -9,6 +9,7 @@ use sqlparser::{
     parser::Parser
 };
 
+use crate::core::Hachimi;
 use crate::il2cpp::{
     api::{il2cpp_object_new, il2cpp_runtime_object_init},
     ext::Il2CppStringExt,
@@ -98,10 +99,20 @@ fn parse_query(query: *mut Il2CppObject, sql: *const Il2CppString) {
     }
 }
 
+static mut QUERY_ADDR: usize = 0;
+
 type QueryFn = extern "C" fn(this: *mut Il2CppObject, sql: *const Il2CppString) -> *mut Il2CppObject;
 pub extern "C" fn Query(this: *mut Il2CppObject, sql: *const Il2CppString) -> *mut Il2CppObject {
     trace!("Query");
-    let query = get_orig_fn!(Query, QueryFn)(this, sql);
+    // In GUI-only mode the `.text` hook is never installed, so fall back to the
+    // raw method address (resolved in `resolve`) instead of a null trampoline.
+    let orig_addr = Hachimi::instance().interceptor
+        .trampoline_or(Query as *const () as usize, unsafe { QUERY_ADDR });
+    let query = if orig_addr != 0 {
+        (unsafe { std::mem::transmute::<usize, QueryFn>(orig_addr) })(this, sql)
+    } else {
+        std::ptr::null_mut()
+    };
     parse_query(query, sql);
     query
 }
@@ -122,18 +133,27 @@ impl_addr_wrapper_fn!(Open, OPEN_ADDR, bool,
 static mut CLOSEDB_ADDR: usize = 0;
 impl_addr_wrapper_fn!(CloseDB, CLOSEDB_ADDR, (), this: *mut Il2CppObject);
 
-pub fn init(LibNative_Runtime: *const Il2CppImage) {
+/// Resolve the method addresses only (no `.text` hooks). Safe under the Global
+/// anti-tamper guard; lets GUI-only mode read the master DB via these wrappers.
+pub fn resolve(LibNative_Runtime: *const Il2CppImage) {
     get_class_or_return!(LibNative_Runtime, "LibNative.Sqlite3", Connection);
-
-    let Query_addr = get_method_addr(Connection, c"Query", 1);
-    let PreparedQuery_addr = get_method_addr(Connection, c"PreparedQuery", 1);
-
-    new_hook!(Query_addr, Query);
-    new_hook!(PreparedQuery_addr, PreparedQuery);
-
     unsafe {
         CLASS = Connection;
+        QUERY_ADDR = get_method_addr(Connection, c"Query", 1);
         OPEN_ADDR = get_method_addr(Connection, c"Open", 4);
         CLOSEDB_ADDR = get_method_addr(Connection, c"CloseDB", 0);
     }
+}
+
+pub fn init(LibNative_Runtime: *const Il2CppImage) {
+    resolve(LibNative_Runtime);
+
+    let query_addr = unsafe { QUERY_ADDR };
+    if query_addr == 0 {
+        return;
+    }
+    let prepared_query_addr = get_method_addr(unsafe { CLASS }, c"PreparedQuery", 1);
+
+    new_hook!(query_addr, Query);
+    new_hook!(prepared_query_addr, PreparedQuery);
 }

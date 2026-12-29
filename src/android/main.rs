@@ -16,6 +16,14 @@ static JAVA_VM: OnceCell<JavaVM> = OnceCell::new();
 
 static BRIDGE_INIT: AtomicBool = AtomicBool::new(false);
 
+// Set when this library is loaded as a standalone lib (e.g. libhachimi.so via
+// System.loadLibrary) rather than as the game's libmain.so replacement. In that
+// mode the game's own libmain.so stays untouched in memory (defeating the 4e06
+// guard's libmain integrity check) and the full seccomp redirect is installed
+// on the main thread by JNI_OnLoad, so bridge_full_init must not downgrade it to
+// the trap logger.
+pub(crate) static STANDALONE: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn java_vm() -> Option<&'static JavaVM> {
     JAVA_VM.get()
 }
@@ -297,6 +305,28 @@ fn created_java_vm_old() -> Option<*mut jni::sys::JavaVM> {
 /// Entry point used by proxy-style hosts that dlopen this library as a
 /// "bridge" (e.g. libuma_bridge.so): one-shot, spawns the real init in a
 /// background thread and returns immediately.
+/// Called by the tiny libmain proxy on the main thread, before it chains to the
+/// real loader, so the seccomp file redirect is active for every thread the
+/// guard later spawns. Marks STANDALONE so bridge_full_init won't downgrade the
+/// handler to the trap logger.
+#[no_mangle]
+pub extern "C" fn uma_install_redirect() {
+    STANDALONE.store(true, Ordering::SeqCst);
+    integrity::install();
+}
+
+/// Mark this library as hosted by an external (C) libmain proxy that already
+/// armed the seccomp file redirect and owns the SIGSYS handler. Setting
+/// STANDALONE makes bridge_full_init skip install_trap_logger so it does NOT
+/// replace the proxy's SIGSYS handler (which would break the redirect and let
+/// the guard see the real proxy libmain and kill the process). The payload then
+/// installs ONLY game hooks (frame_rate + il2cpp + GUI); it never arms its own
+/// redirect. Call this before uma_android_init().
+#[no_mangle]
+pub extern "C" fn uma_set_standalone() {
+    STANDALONE.store(true, Ordering::SeqCst);
+}
+
 #[no_mangle]
 pub extern "C" fn uma_android_init() -> bool {
     if BRIDGE_INIT.swap(true, Ordering::SeqCst) {
@@ -309,13 +339,134 @@ pub extern "C" fn uma_android_init() -> bool {
     true
 }
 
+/// Constructor entry for approach A: this library is shipped as a separate
+/// libhachimi.so and pulled in as a DT_NEEDED dependency of libunity.so, so the
+/// game's own lib__4e06__.so stays genuine and passes the guard's integrity
+/// scan. DT_NEEDED libraries get their `.init_array` run but NOT `JNI_OnLoad`,
+/// so the standalone bootstrap (seccomp redirect for check A + Hachimi init) is
+/// kicked off here. It runs on the thread loading libunity during Unity init,
+/// before libil2cpp — early enough to arm the redirect before the guard's
+/// constructor-time signature check.
+#[cfg(target_os = "android")]
+#[used]
+#[link_section = ".init_array"]
+static HACHIMI_CTOR: extern "C" fn() = hachimi_dtneeded_ctor;
+
+#[cfg(target_os = "android")]
+extern "C" fn hachimi_dtneeded_ctor() {
+    // When shipped AS libmain.so, the game calls JNI_OnLoad, which drives the
+    // real libmain path (preload libunity, chain to the genuine loader). The
+    // .init_array ctor still fires on dlopen, but it must NOT self-bootstrap
+    // here: that ran uma_android_init() (bridge/PASSIVE path) in parallel with
+    // JNI_OnLoad's libmain path -> double init -> ~0.3s death. Only the
+    // DT_NEEDED/standalone layout (libhachimi.so, no JNI_OnLoad) needs this.
+    if integrity::loaded_as_libmain() {
+        return;
+    }
+    // If a JNI_OnLoad already took the standalone path, don't double-init.
+    if STANDALONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // Installs the loader hooks (defers seccomp arming to libil2cpp load, for the
+    // guard's late raw-syscall scan) AND an inline libc openat hook that redirects
+    // base.apk/lib__4e06__ right now, so the genuine guard's EARLY check A (which
+    // runs in attachBaseContext, before libil2cpp, via libc openat) reads the
+    // pristine files. Early seccomp arming instead killed the process with SIGSYS
+    // (ART threads inherit the filter and some block SIGSYS -> fatal).
+    // Entry-isolation test: with this marker present, the ctor installs NOTHING --
+    // no deferred loader hooks, no payload. The redirect is armed solely by the
+    // proxy's explicit uma_install_redirect() -> integrity::install() (a single
+    // early, this-thread prctl arm, matching the working reference proxy). This
+    // removes the double-arm (deferred loader hook + early install) as a variable.
+    if std::path::Path::new("/sdcard/Android/media/com.cygames.umamusume/hachimi/NO_PAYLOAD").exists() {
+        crate::android::main::btrace("NO_PAYLOAD: ctor inert; proxy install() is the only redirect arm");
+        return;
+    }
+    integrity::install_deferred_for_il2cpp();
+    uma_android_init();
+}
+
+/// Returns the load base of libunity.so (the mapping at file offset 0), or 0.
+#[cfg(target_os = "android")]
+fn libunity_base() -> usize {
+    if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+        // The guard's seccomp redirect makes the game load libunity as
+        // libunity_orig.so, so that is the engine mapping we must write into;
+        // fall back to libunity.so. Match the first (r--p 00000000) segment,
+        // whose base + vaddr gives the runtime address.
+        for name in ["libunity_orig.so", "libunity.so"] {
+            for line in maps.lines() {
+                // e.g. "6e04e8e000-6e05253000 r--p 00000000 fe:2d 2049225 .../libunity_orig.so"
+                if line.contains(name) && line.contains(" r--p 00000000 ") {
+                    if let Some(start) = line.split('-').next() {
+                        if let Ok(v) = usize::from_str_radix(start.trim(), 16) {
+                            return v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+/// libunity .data offset of UnityEngine.Application.targetFrameRate (found by
+/// disassembling the get/set_targetFrameRate thunks).
+#[cfg(target_os = "android")]
+const TARGET_FPS_GLOBAL_OFFSET: usize = 0x124cd1c;
+
+#[cfg(target_os = "android")]
+pub(crate) fn spawn_target_fps_global_writer(target: i32) {
+    std::thread::Builder::new()
+        .name("hachimi-fps-global".to_owned())
+        .spawn(move || {
+            // Wait for libunity to be mapped.
+            let mut base = 0usize;
+            for _ in 0..120 {
+                base = libunity_base();
+                if base != 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            if base == 0 {
+                btrace("GLOBAL_FPS: libunity base not found, abort");
+                return;
+            }
+            let global = (base + TARGET_FPS_GLOBAL_OFFSET) as *mut i32;
+            btrace(&format!("GLOBAL_FPS: writer up, base={:#x} global={:p} target={}", base, global, target));
+            let mut n = 0u32;
+            loop {
+                // Read the live target each tick so the GUI fps slider takes
+                // effect (it writes Hachimi.target_fps). A plain volatile store
+                // into libunity's .data has no thread affinity and patches no
+                // .text, so it is both crash- and verifier-safe.
+                let want = Hachimi::instance().target_fps.load(Ordering::Relaxed);
+                let before = unsafe { std::ptr::read_volatile(global) };
+                if want > 0 && before != want {
+                    unsafe { std::ptr::write_volatile(global, want) };
+                }
+                if n < 40 {
+                    btrace(&format!("GLOBAL_FPS: before={} want={}", before, want));
+                    n += 1;
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+        })
+        .ok();
+}
+
 fn bridge_full_init() {
     std::panic::set_hook(Box::new(|info| {
         btrace(&format!("panic: {}", info));
     }));
     btrace("thread started");
     open_trace_file();
-    integrity::install_trap_logger();
+    // In standalone mode the full seccomp redirect was already installed on the
+    // main thread by JNI_OnLoad; don't replace its handler with the trap logger.
+    if !STANDALONE.load(Ordering::SeqCst) {
+        integrity::install_trap_logger();
+    }
     unsafe {
         let vm_ptr = match created_java_vm() {
             Some(p) => {
@@ -355,7 +506,37 @@ fn bridge_full_init() {
             return;
         }
         btrace("Hachimi::init ok");
+        // Diagnostic: with this marker file present, load Hachimi and the file
+        // redirect but install ZERO game hooks (no frame_rate, no il2cpp, no gui).
+        // Lets us tell whether the autonomous scanner's clean-exit is triggered by
+        // our in-memory code patches (hooks) or by something else (libhachimi's
+        // mapping, the seccomp filter, the dormant guard's missing state).
+        if std::path::Path::new("/sdcard/Android/media/com.cygames.umamusume/hachimi/PASSIVE").exists() {
+            btrace("PASSIVE marker present: skipping all game hooks");
+            return;
+        }
+        // Data-only FPS uncap, scanner- and crash-safe: survive like PASSIVE
+        // (no on_dlopen, no il2cpp hooks), but poll-WRITE Unity's targetFrameRate
+        // global in libunity .data (vaddr 0x124cd1c, found by disassembling
+        // get/set_targetFrameRate). The game itself writes this location so the
+        // scanner cannot diff it against the file; a plain memory write has no
+        // thread affinity and never patches .text.
+        if std::path::Path::new("/sdcard/Android/media/com.cygames.umamusume/hachimi/GLOBAL_FPS").exists() {
+            let target = Hachimi::instance().target_fps.load(Ordering::Relaxed);
+            btrace(&format!("GLOBAL_FPS marker present: spawning targetFrameRate global writer (target={})", target));
+            spawn_target_fps_global_writer(target);
+            return;
+        }
+        // frame_rate::install() hooks ANativeWindow_setFrameRate in libandroid.so,
+        // a SYSTEM library that the autonomous scanner (which only hashes the app's
+        // own ~21 libs) does not inspect -- so this patch should be invisible to it.
         frame_rate::install();
+        // Diagnostic/safe mode: stop before the il2cpp method hooks (which patch
+        // libil2cpp.so's .text and DO trip the scanner's clean-exit).
+        if std::path::Path::new("/sdcard/Android/media/com.cygames.umamusume/hachimi/SKIP_IL2CPP").exists() {
+            btrace("SKIP_IL2CPP marker present: frame_rate(anw) only, no il2cpp hooks");
+            return;
+        }
         let hachimi = Hachimi::instance();
 
         // The game dlopened libil2cpp before this library was loaded, so the
@@ -377,12 +558,24 @@ fn bridge_full_init() {
         *hachimi.plugins.lock().unwrap() = plugin_loader::load_libraries();
         hook::init(env.get_raw());
         btrace("hooks initialized, finishing");
-        btrace("limiter-scan: entering");
-        crate::il2cpp::limiter_scan::scan();
-        btrace("limiter-scan: exited");
+        // limiter_scan is a debug probe that enumerates every il2cpp class and
+        // walks raw method/field pointers; it segfaults in this path and isn't
+        // needed for the game to run, so it stays disabled.
+        // btrace("limiter-scan: entering");
+        // crate::il2cpp::limiter_scan::scan();
+        // btrace("limiter-scan: exited");
         // Hosts may trigger this before Unity creates its graphics device;
         // SystemInfo.get_graphicsDeviceType() dereferences null in that
         // window, so wait for the first frames before finishing init.
+        // FPS-probe modes return from hook::init without il2cpp .text hooks and
+        // must stay alive to observe the frame rate; on_hooking_finished installs
+        // GUI/input hooks (il2cpp .text) that the scanner kills, so skip it.
+        if std::path::Path::new("/sdcard/Android/media/com.cygames.umamusume/hachimi/POLL_FPS").exists()
+            || std::path::Path::new("/sdcard/Android/media/com.cygames.umamusume/hachimi/INTROSPECT").exists()
+        {
+            btrace("FPS-probe mode: skipping on_hooking_finished");
+            return;
+        }
         let hachimi2 = hachimi.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(8));
@@ -405,6 +598,23 @@ pub extern "C" fn JNI_OnLoad(vm: JavaVM, reserved: *mut c_void) -> jint {
     if vm.get_java_vm_pointer().is_null() {
         // dlopen'ed as a bridge library (no JVM argument): the real
         // initialization happens in uma_android_init()'s thread instead.
+        return jni::sys::JNI_VERSION_1_6;
+    }
+    if !integrity::loaded_as_libmain() {
+        // Loaded as a standalone library (e.g. libhachimi.so via
+        // System.loadLibrary) with a valid JVM. The game's real libmain.so is
+        // left in place and bootstraps Unity normally; we never chain to it.
+        // Install the file redirect now, on the main thread, so every thread
+        // the guard later spawns inherits it, then run the heavy init (il2cpp
+        // hooks, frame rate) off a background thread like the bridge path.
+        STANDALONE.store(true, Ordering::SeqCst);
+        // Prepare the redirect now, but hold the seccomp filter back until
+        // libil2cpp.so loads: arming it this early (attachBaseContext) traps the
+        // app's Firebase/Crashlytics/DEX boot threads and SIGSYS-loops. The guard
+        // that needs defeating lives in il2cpp, so arming at il2cpp-load (TSYNC,
+        // all threads) is both safe and in time.
+        integrity::install_deferred_for_il2cpp();
+        uma_android_init();
         return jni::sys::JNI_VERSION_1_6;
     }
     // Load libunity before the seccomp redirect is active, so the linker

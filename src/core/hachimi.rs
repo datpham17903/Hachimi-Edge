@@ -374,8 +374,15 @@ impl Hachimi {
             }
         }
 
+        // The native sqlite3 hooks patch libnative.so's .text; on Global that lib
+        // is watched by the anti-tamper verifier (Check B), so the patch triggers
+        // a clean self-exit when the game opens its master DB (right after login).
+        // GUI-only mode (no_il2cpp_hook) does no DB localization, so skip them.
         #[cfg(target_os = "android")]
-        if filename_lower.contains("libnative.so") && !self.config.load().android.no_sqlite_hook {
+        if filename_lower.contains("libnative.so")
+            && !self.config.load().android.no_sqlite_hook
+            && !self.config.load().android.no_il2cpp_hook
+        {
             unsafe {
                 let handle_ptr = handle as *mut libc::c_void;
 
@@ -418,18 +425,45 @@ impl Hachimi {
     }
 
     pub fn on_hooking_finished(&self) {
-        self.hooking_finished.store(true, atomic::Ordering::Relaxed);
+        // Idempotent: both the criware-dlopen trigger and the C-proxy's delayed
+        // call can reach here. Running the full init twice re-hooks eglSwapBuffers
+        // and re-inits the painter mid-render, which glitches the screen (and
+        // leaves a stale hook entry). First caller wins; the rest are no-ops.
+        if self.hooking_finished.swap(true, atomic::Ordering::AcqRel) {
+            crate::android::main::btrace("on_hooking_finished: already done, skipping");
+            return;
+        }
 
         info!("GameAssembly finished loading");
         il2cpp::symbols::init();
         if !self.config.load().android.no_il2cpp_hook {
             il2cpp::hook::init();
+            // on_game_initialized loads master-DB character/skill data via il2cpp
+            // calls that depend on the hooks and cached state installed above; in
+            // GUI-only mode (no_il2cpp_hook) those are absent and it SIGSEGVs, so
+            // run it only when the il2cpp hooks are active.
+            // By the time it finished hooking the game will have already finished initializing
+            GameSystem::on_game_initialized();
         }
 
-        // By the time it finished hooking the game will have already finished initializing
-        GameSystem::on_game_initialized();
-
         let config = self.config.load();
+        // GUI-only mode can't use the il2cpp .text frame-rate hooks (they trip the
+        // guard). Drive fps verifier-safe instead: an attached background thread
+        // *calls* Unity's set_targetFrameRate icall (calls are allowed; only code
+        // patches are detected), re-applying the target each tick, paired with
+        // render_hook's eglSwapInterval(0) which drops the EGL vsync cap.
+        #[cfg(target_os = "android")]
+        if config.android.no_il2cpp_hook {
+            crate::android::fps_safe::install();
+            // Above 60 the game paces via Gallop.FrameRateController, not
+            // targetFrameRate; drive it verifier-safe by CALLING its own
+            // override/reflect methods each tick (the methods hachimi normally
+            // hooks).
+            crate::android::fps_frc_safe::install();
+            // Skill data descriptions, reproduced verifier-safe (il2cpp calls +
+            // object scan) because the normal DB-query hook trips the guard.
+            crate::android::skill_desc_safe::install();
+        }
         crate::android::main::btrace("on_hooking_finished: pre-gui");
         if !config.disable_gui {
             gui_impl::init();
@@ -804,7 +838,10 @@ pub struct Config {
     pub lazy_translation_updates: bool,
     #[serde(default)]
     pub etag_translation_updates: bool,
-    #[serde(default)]
+    // Fork default: auto-update-check OFF. The Hachimi GitHub self-updater
+    // points at upstream, which lacks the Global support this fork adds;
+    // "updating" would overwrite the mod. Users can re-enable in the config editor.
+    #[serde(default = "Config::default_true")]
     pub disable_auto_update_check: bool,
 
     #[serde(default)]

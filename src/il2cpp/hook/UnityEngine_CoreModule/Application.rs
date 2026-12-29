@@ -53,7 +53,15 @@ pub extern "C" fn set_targetFrameRate(mut value: i32) {
             value = unfocused_fps;
         }
     }
-    get_orig_fn!(set_targetFrameRate, SetTargetFrameRateFn)(value);
+    // The hook may not be installed (GUI-only / no_il2cpp_hook mode): the GUI's
+    // fps slider calls this fn directly, so a null trampoline would crash. Skip
+    // the orig call when unhooked; the global-writer applies the rate instead.
+    let trampoline =
+        Hachimi::instance().interceptor.get_trampoline_addr(set_targetFrameRate as *const () as usize);
+    if trampoline != 0 {
+        let orig: SetTargetFrameRateFn = unsafe { std::mem::transmute(trampoline) };
+        orig(value);
+    }
     {
         // Verify Unity actually holds our value: read the target back.
         static RB_PROBE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

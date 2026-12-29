@@ -1278,6 +1278,9 @@ fn get_view(mut env: JNIEnv<'_>) -> Option<JObject<'_>> {
 }
 
 pub static mut NATIVE_INJECT_EVENT_ADDR: usize = 0;
+/// Set once we have installed the input hook via ArtMethod.data_ replacement
+/// (verifier-safe); init_internal then skips the dobby .text hook.
+static INJECT_REPLACED: AtomicBool = AtomicBool::new(false);
 
 /// ART fallback: the game registers `nativeInjectEvent` through
 /// RegisterNatives before the bridge's hook can observe it, so the address
@@ -1445,6 +1448,46 @@ fn resolve_native_inject_event_addr(env: &mut jni::JNIEnv) -> Option<usize> {
         }
     };
     crate::android::main::btrace(&format!("input: jmethodID {:#x}", method));
+    // PREFER the LIVE native pointer stored in the ArtMethod. For a registered
+    // native method ART dispatches through ArtMethod.data_ (the JNI fn), at byte
+    // offset 0x10 on 64-bit ART: declaring_class_(4) access_flags_(4)
+    // dex_method_index_(4) method_index_(2) hotness_(2) = 0x10, then void* data_.
+    // (The triple scan below reads a static JNINativeMethod table, which may be a
+    // duplicate/inactive copy — found empirically to never receive calls.)
+    // NOTE: read raw BYTE offsets via a u8 base; `(*usize).add(n)` steps n*8.
+    for boff in [0x00usize, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38] {
+        let v = unsafe { ((method as *const u8).add(boff) as *const usize).read_unaligned() };
+        let inrange = v >= lo && v < hi;
+        crate::android::main::btrace(&format!("input: ArtMethod[+{:#x}] = {:#x} libunity={}", boff, v, inrange));
+    }
+    // +0x10 is ArtMethod.data_ = the per-method registered native fn pointer that
+    // ART actually dispatches to (confirmed: +0x0 qword high32 = access_flags with
+    // NATIVE|FINAL|PRIVATE; +0x18 = the shared quick JNI trampoline).
+    //
+    // IMPORTANT: nativeInjectEvent lives in libunity (here mapped as libunity_orig
+    // after the seccomp redirect). The anti-tamper guard does a file-vs-memory scan
+    // of libunity, so a dobby .text patch there trips "Check B" (clean self-exit
+    // ~0.2s later). Instead we REPLACE the ArtMethod.data_ pointer (which lives in
+    // ART's writable LinearAlloc heap, NOT in any scanned library) with our hook fn
+    // and keep the original as the trampoline. libunity .text stays byte-identical.
+    let data_ptr = unsafe { ((method as *const u8).add(0x10) as *const usize).read_unaligned() };
+    if data_ptr != 0 && addr_in_exec_mapping(data_ptr) {
+        if INJECT_REPLACED.swap(true, Ordering::AcqRel) {
+            return Some(data_ptr); // already installed by an earlier call
+        }
+        let slot = (method as *const u8 as usize) + 0x10;
+        let page = 0x1000usize;
+        let page_start = (slot & !(page - 1)) as *mut libc::c_void;
+        unsafe {
+            libc::mprotect(page_start, page * 2, libc::PROT_READ | libc::PROT_WRITE);
+            (slot as *mut usize).write(nativeInjectEvent as *const () as usize);
+        }
+        Hachimi::instance().interceptor.register_manual(nativeInjectEvent as *const () as usize, data_ptr);
+        unsafe { NATIVE_INJECT_EVENT_ADDR = data_ptr; }
+        crate::android::main::btrace(&format!(
+            "input: REPLACED ArtMethod.data_ (orig native {:#x}) with hook via JNI data_ swap", data_ptr));
+        return Some(data_ptr);
+    }
     // ART 17 no longer exposes the raw entry pointer in the ArtMethod's
     // first qwords, so prefer scanning libunity's RegisterNatives tables:
     // { name, sig, fn } triples where `name` points at the method name.
@@ -1470,6 +1513,25 @@ fn resolve_native_inject_event_addr(env: &mut jni::JNIEnv) -> Option<usize> {
     }
     crate::android::main::btrace("input: ArtMethod scan found nothing");
     None
+}
+
+/// True if `addr` falls inside any executable mapping, and log its pathname.
+fn addr_in_exec_mapping(addr: usize) -> bool {
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return false };
+    for line in maps.lines() {
+        let mut it = line.split_whitespace();
+        let Some(range) = it.next() else { continue };
+        let Some(perms) = it.next() else { continue };
+        if !perms.contains('x') { continue; }
+        let Some((a, b)) = range.split_once('-') else { continue };
+        let (Ok(a), Ok(b)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) else { continue };
+        if addr >= a && addr < b {
+            let path = line.rsplit(' ').next().unwrap_or("?");
+            crate::android::main::btrace(&format!("input: data_ {:#x} is in exec mapping {}", addr, path));
+            return true;
+        }
+    }
+    false
 }
 
 /// All libunity.so mappings as (lo, hi, exec).
@@ -1611,7 +1673,12 @@ fn init_internal() -> Result<(), Error> {
         }
     }
     let native_inject_event_addr = unsafe { NATIVE_INJECT_EVENT_ADDR };
-    if native_inject_event_addr != 0 {
+    if INJECT_REPLACED.load(Ordering::Acquire) {
+        // Already installed verifier-safe via ArtMethod.data_ replacement; a dobby
+        // .text patch of libunity would trip the anti-tamper scan, so skip it.
+        info!("nativeInjectEvent installed via JNI data_ replacement");
+    }
+    else if native_inject_event_addr != 0 {
         info!("Hooking nativeInjectEvent");
         Hachimi::instance().interceptor.hook(unsafe { NATIVE_INJECT_EVENT_ADDR }, nativeInjectEvent as usize)?;
     }

@@ -1,19 +1,38 @@
+use crate::core::Hachimi;
 use crate::il2cpp::{symbols::get_method_addr, types::*};
 
 use super::Connection::SELECT_QUERIES;
 
+static mut GETTEXT_ADDR: usize = 0;
+
 type GetTextFn = extern "C" fn(this: *mut Il2CppObject, idx: i32) -> *mut Il2CppString;
 pub extern "C" fn GetText(this: *mut Il2CppObject, idx: i32) -> *mut Il2CppString {
+    // Raw-address fallback so this wrapper works in GUI-only mode (no `.text` hook).
+    let orig_addr = Hachimi::instance().interceptor
+        .trampoline_or(GetText as *const () as usize, unsafe { GETTEXT_ADDR });
+    let orig = || -> *mut Il2CppString {
+        if orig_addr != 0 {
+            (unsafe { std::mem::transmute::<usize, GetTextFn>(orig_addr) })(this, idx)
+        } else {
+            std::ptr::null_mut()
+        }
+    };
     if let Some(query) = SELECT_QUERIES.lock().unwrap().get(&(this as usize)) {
-        return query.get_text(this, idx).unwrap_or_else(|| get_orig_fn!(GetText, GetTextFn)(this, idx));
+        return query.get_text(this, idx).unwrap_or_else(orig);
     }
-    get_orig_fn!(GetText, GetTextFn)(this, idx)
+    orig()
 }
+
+static mut DISPOSE_ADDR: usize = 0;
 
 type DisposeFn = extern "C" fn(this: *mut Il2CppObject);
 pub extern "C" fn Dispose(this: *mut Il2CppObject) {
     SELECT_QUERIES.lock().unwrap().remove(&(this as usize));
-    get_orig_fn!(Dispose, DisposeFn)(this);
+    let orig_addr = Hachimi::instance().interceptor
+        .trampoline_or(Dispose as *const () as usize, unsafe { DISPOSE_ADDR });
+    if orig_addr != 0 {
+        (unsafe { std::mem::transmute::<usize, DisposeFn>(orig_addr) })(this);
+    }
 }
 
 static mut GETINT_ADDR: usize = 0;
@@ -22,17 +41,26 @@ impl_addr_wrapper_fn!(GetInt, GETINT_ADDR, i32, this: *mut Il2CppObject, index: 
 static mut STEP_ADDR: usize = 0;
 impl_addr_wrapper_fn!(Step, STEP_ADDR, bool, this: *mut Il2CppObject);
 
-pub fn init(LibNative_Runtime: *const Il2CppImage) {
+/// Resolve the method addresses only (no `.text` hooks).
+pub fn resolve(LibNative_Runtime: *const Il2CppImage) {
     get_class_or_return!(LibNative_Runtime, "LibNative.Sqlite3", Query);
-
-    let GetText_addr = get_method_addr(Query, c"GetText", 1);
-    let Dispose_addr = get_method_addr(Query, c"Dispose", 0);
-
-    new_hook!(GetText_addr, GetText);
-    new_hook!(Dispose_addr, Dispose);
-
     unsafe {
+        GETTEXT_ADDR = get_method_addr(Query, c"GetText", 1);
+        DISPOSE_ADDR = get_method_addr(Query, c"Dispose", 0);
         GETINT_ADDR = get_method_addr(Query, c"GetInt", 1);
         STEP_ADDR = get_method_addr(Query, c"Step", 0);
     }
+}
+
+pub fn init(LibNative_Runtime: *const Il2CppImage) {
+    resolve(LibNative_Runtime);
+
+    let gettext_addr = unsafe { GETTEXT_ADDR };
+    let dispose_addr = unsafe { DISPOSE_ADDR };
+    if gettext_addr == 0 || dispose_addr == 0 {
+        return;
+    }
+
+    new_hook!(gettext_addr, GetText);
+    new_hook!(dispose_addr, Dispose);
 }
